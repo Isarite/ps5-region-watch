@@ -105,6 +105,19 @@ keeps running for the whole session (no idle-exit, no timeout). It patches
 every fresh `SceDiscPlayer` (for example after closing and reopening the movie
 app).
 
+Optional DVD TestKit-guard neutralization (Byepervisor/Relapse DVD fix;
+default enabled, `DVD_UNLOCK=1`): `SceDiscPlayer` RVA `0x70c3` contains a 5-byte
+call to the internal `machdep.idps` product-code check. That check returns true
+when the console presents as a TestKit/DEX (target_id `0x82`, IDPS product
+bytes `02 82`), and `0x406fb0` then rejects DVD media types with
+`cannot play disc(Teskit can play only BDMV-DISC)` / error `0x41` /
+CE-110552-4. The watcher replaces the call with `31 c0 90 90 90`
+(`xor eax,eax; nop x3`) so the normal DVD branch is taken; original bytes are
+`e8 48 54 05 00`. This is a player-side userland patch only (no drive
+firmware/RPC/AACS changes). It restores the native DVD region path;
+cross-region DVD playback still follows the player's DVD region
+check/prompt (a separate DVD-region bypass is future work).
+
 ## Configuration
 
 Optional config file on the console:
@@ -115,9 +128,11 @@ The file is read when the watcher starts (restart the watcher or reboot after
 changing it). If the file is absent, built-in defaults are used:
 
 ```
-A=1
-B=1
-C=4
+A=7
+B=7
+C=7
+DVD_UNLOCK=1
+DRY_RUN=0
 LOG_LEVEL=info
 ```
 
@@ -128,6 +143,13 @@ LOG_LEVEL=info
 - Lines starting with `#` and blank lines are ignored. Unknown keys, bad
   values, or a missing `=` abort the watcher safely (`status=abort
   reason=bad_config`) without writing.
+- `DVD_UNLOCK=1` (default) enables the `0x70c3` TestKit-guard neutralization
+  patch; `DVD_UNLOCK=0` disables it (only the A/B/C BD region branches are
+  handled). `DVD_TESTKIT_BYPASS` is accepted as an alias.
+- `DRY_RUN=1` (default 0) runs the full anchor/RVA/old-byte validation and
+  logs `patching ... dry_run=1` + `status=ok dry_run=1 would_patch=...`
+  without writing anything, for pre-write verification; set `DRY_RUN=0` and
+  restart the watcher to enable writes.
 - `LOG_LEVEL=info` (default) or `LOG_LEVEL=debug`; `DEBUG=0` / `DEBUG=1` is
   accepted as an alias. Debug enables the periodic heartbeat (30 minutes;
   `elapsed_ms=...`) and debug-only messages. At `info` the resident watcher
@@ -138,13 +160,14 @@ LOG_LEVEL=info
 
 Examples are in `examples/`:
 
-- `eu-default-region-a.conf` — EU console, present Region A (B→1; defaults)
+- `eu-default-region-a.conf` — EU console, present Region A only (B→1; explicit override of the all-regions default)
 - `region-a-only.conf` — present A only on any console (`A=1 B=1 C=1`)
 - `region-b-only.conf` — present B only (`A=2 B=2 C=2`)
 - `region-c-only.conf` — present C only (`A=4 B=4 C=4`)
 - `all-regions.conf` — present A|B|C (`A=7 B=7 C=7`)
 - `eu-a-plus-c.conf` — EU console, present A|C (`B=5`)
 - `debug-logging.conf` — defaults with `LOG_LEVEL=debug`
+- `dry-run.conf` — defaults with `DRY_RUN=1` (no writes)
 
 To upload a config with the ps5upload engine, POST JSON to
 `http://127.0.0.1:19113/api/transfer/file-list` with `addr`,
@@ -153,9 +176,9 @@ To upload a config with the ps5upload engine, POST JSON to
 
 ### Console-region notes
 
-- EU (`EU8`, registry letter `"B"`): default config `A=1 B=1 C=4` turns
-  `"B"` into A. For Region C discs use `B=4` (C only), `B=5` (A|C), or
-  `B=7` (A|B|C).
+- EU (`EU8`, registry letter `"B"`): built-in default `A=7 B=7 C=7` turns
+  `"B"` into A|B|C (mask 7). For stricter matching set `B=1` (A only),
+  `B=4` (C only), or `B=5` (A|C).
 - US/JP consoles (region letters likely `"A"` on 13.60): their native mapping
   is already A (1). To present another mask set `A=4` (C) or `A=7` (all)
   (or set all three keys to the same target mask).
@@ -174,7 +197,7 @@ Reports go to `/data/region-study/shim_region_watch_resident_latest.txt`
 A healthy patch log contains e.g.:
 
 ```
-config path=/data/region-study/shim_watch.conf source=defaults A=1 B=1 C=4 log_level=info
+config path=/data/region-study/shim_watch.conf source=defaults A=7 B=7 C=7 log_level=info
 target_seen pid=102 comm="SceDiscPlayer"
 patching pid=102 comm="SceDiscPlayer" candidate=REGION letter=B site_va=0x40fe08 old=2 new=1
 write_call va=0x40fe08 paddr=... len=0x4 rc=0

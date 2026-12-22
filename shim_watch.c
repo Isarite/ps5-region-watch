@@ -106,8 +106,21 @@ static const sw_region_branch_t sw_region_branches[3] = {
    {0xc7, 0x83, 0x7c, 0x01, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00}},
 };
 #define SW_CFG_PATH "/data/region-study/shim_watch.conf"
-/* Defaults preserve the verified EU behaviour: A->1, B->1, C->4. */
-static uint32_t sw_region_target[3] = {1u, 1u, 4u};
+/* Defaults present all Blu-ray regions: A/B/C -> mask 7. */
+static uint32_t sw_region_target[3] = {7u, 7u, 7u};
+
+/* DVD TestKit-spoof guard (Byepervisor/Relapse entry sets target_id 0x82):
+ * SceDiscPlayer RVA 0x70c3 call 0x45c510. */
+static const uint8_t sw_dvd_anchor[16] = {
+  0xe8, 0x48, 0x54, 0x05, 0x00, 0x8b, 0x4b, 0x04,
+  0x85, 0xc0, 0x74, 0x0e, 0x83, 0xf9, 0x01, 0x74
+};
+#define SW_DVD_ANCHOR_RVA 0x70c3ull
+#define SW_DVD_SITE_RVA   0x70c3ull
+static const uint8_t sw_dvd_orig[5]  = {0xe8, 0x48, 0x54, 0x05, 0x00};
+static const uint8_t sw_dvd_patch[5] = {0x31, 0xc0, 0x90, 0x90, 0x90};
+static int sw_dvd_unlock = 1;
+static int sw_dry_run = 0;
 
 static char *
 sw_trim(char *s) {
@@ -145,10 +158,12 @@ sw_load_region_config(rp_log_t *log) {
   if(!fp) {
     if(errno == ENOENT) {
       rp_logf(log,
-              "config path=%s source=defaults A=%u B=%u C=%u log_level=%s\n",
+              "config path=%s source=defaults A=%u B=%u C=%u "
+              "dvd_unlock=%d dry_run=%d log_level=%s\n",
               SW_CFG_PATH, (unsigned)sw_region_target[0],
               (unsigned)sw_region_target[1],
-              (unsigned)sw_region_target[2], "info");
+              (unsigned)sw_region_target[2], sw_dvd_unlock, sw_dry_run,
+              "info");
       return 0;
     }
     rp_logf(log, "config path=%s source=error errno=%d\n", SW_CFG_PATH,
@@ -201,6 +216,28 @@ sw_load_region_config(rp_log_t *log) {
       sw_debug = val ? 1 : 0;
       continue;
     }
+    if(sw_eq_ci(p, "DVD_UNLOCK") || sw_eq_ci(p, "DVD_TESTKIT_BYPASS")) {
+      errno = 0;
+      val = strtoul(eq, &end, 0);
+      if(errno || end == eq || (end && *sw_trim(end)) || val > 1ul) {
+        rp_logf(log, "config status=bad_value key=%s value=%s\n", p, eq);
+        fclose(fp);
+        return -1;
+      }
+      sw_dvd_unlock = val ? 1 : 0;
+      continue;
+    }
+    if(sw_eq_ci(p, "DRY_RUN")) {
+      errno = 0;
+      val = strtoul(eq, &end, 0);
+      if(errno || end == eq || (end && *sw_trim(end)) || val > 1ul) {
+        rp_logf(log, "config status=bad_value key=%s value=%s\n", p, eq);
+        fclose(fp);
+        return -1;
+      }
+      sw_dry_run = val ? 1 : 0;
+      continue;
+    }
     if(strlen(p) != 1) {
       rp_logf(log, "config status=bad_key key=%s\n", p);
       fclose(fp);
@@ -241,10 +278,10 @@ sw_load_region_config(rp_log_t *log) {
   fclose(fp);
   rp_logf(log,
           "config path=%s source=file keys_mask=0x%x A=%u B=%u C=%u "
-          "log_level=%s\n",
+          "dvd_unlock=%d dry_run=%d log_level=%s\n",
           SW_CFG_PATH, seen, (unsigned)sw_region_target[0],
           (unsigned)sw_region_target[1], (unsigned)sw_region_target[2],
-          sw_debug ? "debug" : "info");
+          sw_dvd_unlock, sw_dry_run, sw_debug ? "debug" : "info");
   return 0;
 }
 #endif
@@ -468,6 +505,24 @@ sw_revert_branches(rp_log_t *log, pid_t pid, const uint64_t site_va[3],
   }
 }
 
+static void
+sw_revert_dvd(rp_log_t *log, pid_t pid, uint64_t dvd_site_va,
+              int *dvd_patched) {
+  uint8_t rb[5];
+
+  if(!*dvd_patched) {
+    return;
+  }
+  if(!sh_mem_write(log, pid, dvd_site_va, sw_dvd_orig, sizeof(sw_dvd_orig)) &&
+     !rp_mem_read(pid, (uintptr_t)dvd_site_va, rb, sizeof(rb)) &&
+     !memcmp(rb, sw_dvd_orig, sizeof(sw_dvd_orig))) {
+    rp_logf(log, "revert letter=DVD_TESTKIT status=ok bytes=e848540500\n");
+  } else {
+    rp_logf(log, "revert letter=DVD_TESTKIT status=failed\n");
+  }
+  *dvd_patched = 0;
+}
+
 static int
 sw_attempt(rp_log_t *log, pid_t pid, const char *comm, sh_range_t *ranges) {
   size_t nr = 0;
@@ -476,9 +531,13 @@ sw_attempt(rp_log_t *log, pid_t pid, const char *comm, sh_range_t *ranges) {
   uint64_t cstart = 0;
   uint64_t cend = 0;
   sh_scan_result_t res[3];
+  sh_scan_result_t dres;
   uint64_t site_va[3];
+  uint64_t dvd_site_va = 0;
   uint8_t cur[3][4];
+  uint8_t dvd_cur[5];
   int patched[3];
+  int dvd_patched = 0;
   int any_anchor = 0;
   int fresh_ok = 1;
 
@@ -495,6 +554,7 @@ sw_attempt(rp_log_t *log, pid_t pid, const char *comm, sh_range_t *ranges) {
     return -1;
   }
   memset(res, 0, sizeof(res));
+  memset(&dres, 0, sizeof(dres));
   memset(site_va, 0, sizeof(site_va));
   memset(patched, 0, sizeof(patched));
   for(int i = 0; i < 3; i++) {
@@ -529,6 +589,33 @@ sw_attempt(rp_log_t *log, pid_t pid, const char *comm, sh_range_t *ranges) {
       fresh_ok = 0;
     }
   }
+  if(sw_dvd_unlock) {
+    if(sw_scan_cluster(pid, ranges, first, last, sw_dvd_anchor,
+                       sizeof(sw_dvd_anchor), &dres)) {
+      return 0;
+    }
+    if(dres.total > 0) {
+      any_anchor = 1;
+    }
+    if(dres.total != 1) {
+      fresh_ok = 0;
+    } else {
+      dvd_site_va = dres.hits[0];
+      if((dvd_site_va - cstart) != SW_DVD_ANCHOR_RVA) {
+        rp_logf(log,
+                "status=abort reason=rva_mismatch pid=%d letter=DVD_TESTKIT "
+                "site_rva=0x%llx\n",
+                (int)pid, (unsigned long long)(dvd_site_va - cstart));
+        return -1;
+      }
+      if(rp_mem_read(pid, (uintptr_t)dvd_site_va, dvd_cur,
+                     sizeof(dvd_cur))) {
+        fresh_ok = 0;
+      } else if(memcmp(dvd_cur, sw_dvd_orig, sizeof(dvd_cur))) {
+        fresh_ok = 0;
+      }
+    }
+  }
   if(!fresh_ok) {
     /* Accept a process already carrying the configured values (e.g. watcher
      * restarted while player alive), otherwise wait/abort. */
@@ -550,6 +637,17 @@ sw_attempt(rp_log_t *log, pid_t pid, const char *comm, sh_range_t *ranges) {
         continue;
       }
       if(sw_get_u32(valb) != sw_region_target[i]) {
+        all_target = 0;
+      }
+    }
+    if(sw_dvd_unlock) {
+      uint8_t db[16];
+      uint64_t dva = cstart + SW_DVD_SITE_RVA;
+
+      dvd_site_va = dva;
+      if(rp_mem_read(pid, (uintptr_t)dva, db, sizeof(db)) ||
+         memcmp(db, sw_dvd_patch, sizeof(sw_dvd_patch)) ||
+         memcmp(db + 5, sw_dvd_anchor + 5, sizeof(sw_dvd_anchor) - 5)) {
         all_target = 0;
       }
     }
@@ -582,11 +680,15 @@ sw_attempt(rp_log_t *log, pid_t pid, const char *comm, sh_range_t *ranges) {
       sw_put_u32(nb, sw_region_target[i]);
       rp_logf(log,
               "patching pid=%d comm=\"%s\" candidate=REGION letter=%c "
-              "site_va=0x%llx old=%u new=%u\n",
+              "site_va=0x%llx old=%u new=%u dry_run=%d\n",
               (int)pid, comm, sw_region_branches[i].letter,
               (unsigned long long)site_va[i],
               (unsigned)sw_region_branches[i].orig_value,
-              (unsigned)sw_region_target[i]);
+              (unsigned)sw_region_target[i], sw_dry_run);
+      npatch++;
+      if(sw_dry_run) {
+        continue;
+      }
       wrc = sh_mem_write(log, pid, site_va[i], nb, sizeof(nb));
       patched[i] = 1;
       if(wrc) {
@@ -594,6 +696,7 @@ sw_attempt(rp_log_t *log, pid_t pid, const char *comm, sh_range_t *ranges) {
                 "status=abort reason=write_failed pid=%d letter=%c wrc=%d\n",
                 (int)pid, sw_region_branches[i].letter, wrc);
         sw_revert_branches(log, pid, site_va, patched);
+        sw_revert_dvd(log, pid, dvd_site_va, &dvd_patched);
         return -1;
       }
       memset(rb, 0, sizeof(rb));
@@ -605,15 +708,58 @@ sw_attempt(rp_log_t *log, pid_t pid, const char *comm, sh_range_t *ranges) {
                 (int)pid, sw_region_branches[i].letter,
                 (unsigned)sw_region_target[i]);
         sw_revert_branches(log, pid, site_va, patched);
+        sw_revert_dvd(log, pid, dvd_site_va, &dvd_patched);
         return -1;
       }
+    }
+    if(sw_dvd_unlock) {
+      uint8_t rb[16];
+      int wrc;
+
+      rp_logf(log,
+              "patching pid=%d comm=\"%s\" candidate=DVD_TESTKIT "
+              "site_va=0x%llx old=e848540500 new=31c0909090 dry_run=%d\n",
+              (int)pid, comm, (unsigned long long)dvd_site_va, sw_dry_run);
       npatch++;
+      if(!sw_dry_run) {
+        wrc = sh_mem_write(log, pid, dvd_site_va, sw_dvd_patch,
+                           sizeof(sw_dvd_patch));
+        dvd_patched = 1;
+        if(wrc) {
+          rp_logf(log,
+                  "status=abort reason=write_failed pid=%d "
+                  "letter=DVD_TESTKIT wrc=%d\n", (int)pid, wrc);
+          sw_revert_branches(log, pid, site_va, patched);
+          sw_revert_dvd(log, pid, dvd_site_va, &dvd_patched);
+          return -1;
+        }
+        memset(rb, 0, sizeof(rb));
+        if(rp_mem_read(pid, (uintptr_t)dvd_site_va, rb, sizeof(rb)) ||
+           memcmp(rb, sw_dvd_patch, sizeof(sw_dvd_patch)) ||
+           memcmp(rb + 5, sw_dvd_anchor + 5, sizeof(sw_dvd_anchor) - 5)) {
+          rp_logf(log,
+                  "status=abort reason=readback_failed pid=%d "
+                  "letter=DVD_TESTKIT\n", (int)pid);
+          sw_revert_branches(log, pid, site_va, patched);
+          sw_revert_dvd(log, pid, dvd_site_va, &dvd_patched);
+          return -1;
+        }
+      }
     }
     if(npatch == 0) {
       rp_logf(log,
               "target pid=%d comm=\"%s\" candidate=REGION "
               "state=native_no_change continue_waiting=1\n",
               (int)pid, comm);
+      return 2;
+    }
+    if(sw_dry_run) {
+      rp_logf(log,
+              "status=ok dry_run=1 would_patch=%d targets=A:%u,B:%u,C:%u "
+              "dvd_unlock=%d\n",
+              npatch, (unsigned)sw_region_target[0],
+              (unsigned)sw_region_target[1],
+              (unsigned)sw_region_target[2], sw_dvd_unlock);
       return 2;
     }
     /* Final verification of all three configured values. */
@@ -626,6 +772,7 @@ sw_attempt(rp_log_t *log, pid_t pid, const char *comm, sh_range_t *ranges) {
                 "status=abort reason=final_verify_failed pid=%d letter=%c\n",
                 (int)pid, sw_region_branches[i].letter);
         sw_revert_branches(log, pid, site_va, patched);
+        sw_revert_dvd(log, pid, dvd_site_va, &dvd_patched);
         return -1;
       }
       rp_logf(log, "verify letter=%c rva=0x%llx value=%u\n",
@@ -633,11 +780,29 @@ sw_attempt(rp_log_t *log, pid_t pid, const char *comm, sh_range_t *ranges) {
               (unsigned long long)sw_region_branches[i].site_rva,
               (unsigned)sw_region_target[i]);
     }
+    if(dvd_patched) {
+      uint8_t rb[16];
+
+      if(rp_mem_read(pid, (uintptr_t)dvd_site_va, rb, sizeof(rb)) ||
+         memcmp(rb, sw_dvd_patch, sizeof(sw_dvd_patch)) ||
+         memcmp(rb + 5, sw_dvd_anchor + 5, sizeof(sw_dvd_anchor) - 5)) {
+        rp_logf(log,
+                "status=abort reason=final_verify_failed pid=%d "
+                "letter=DVD_TESTKIT\n", (int)pid);
+        sw_revert_branches(log, pid, site_va, patched);
+        sw_revert_dvd(log, pid, dvd_site_va, &dvd_patched);
+        return -1;
+      }
+      rp_logf(log,
+              "verify letter=DVD_TESTKIT rva=0x%llx value=31c0909090\n",
+              (unsigned long long)SW_DVD_SITE_RVA);
+    }
     rp_logf(log,
             "status=ok patch_applied=1 pid=%d candidate=REGION patches=%d "
-            "targets=A:%u,B:%u,C:%u\n",
+            "targets=A:%u,B:%u,C:%u dvd_unlock=%d\n",
             (int)pid, npatch, (unsigned)sw_region_target[0],
-            (unsigned)sw_region_target[1], (unsigned)sw_region_target[2]);
+            (unsigned)sw_region_target[1], (unsigned)sw_region_target[2],
+            sw_dvd_unlock);
     return 1;
   }
 }
@@ -915,6 +1080,9 @@ main(void) {
       rc = sw_attempt(&log, pids[i], comms[i], ranges);
       if(rc == 2 && seen_idx < SW_MAX_SEEN) {
         seen[seen_idx].state = 2;
+#if defined(SHIM_REGION_CONFIG)
+        rp_publish_latest(&log, SW_TOOL);
+#endif
       } else if(rc == 1) {
 #if defined(SHIM_RESIDENT)
         if(seen_idx < SW_MAX_SEEN) {
