@@ -1,7 +1,8 @@
 # Region Watch — Blu-ray region compatibility watcher (PS5 13.60)
 
 `region-watch` is a standalone runtime compatibility shim for the PS5 disc
-player. It runs as a small resident payload, patches the disc player's
+player. It allows out of region Blu-ray disc playback through the native player.
+It runs as a small resident payload, patches the disc player's
 Blu-ray region mapping in memory when a fresh `SceDiscPlayer` process appears,
 verifies the write, and can autoload through Payload Manager. Read-only
 monitoring payloads are included to inspect the player state and locate
